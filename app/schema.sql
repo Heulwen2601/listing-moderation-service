@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS listings (
     id              TEXT PRIMARY KEY,
     idempotency_key TEXT        NOT NULL UNIQUE,
     request_hash    TEXT        NOT NULL,
+    fingerprint     TEXT        NOT NULL,
     seller_id       TEXT        NOT NULL REFERENCES sellers(id),
     title           TEXT        NOT NULL,
     description     TEXT        NOT NULL,
@@ -44,3 +45,6 @@ CREATE INDEX IF NOT EXISTS listings_pending_idx
 -- GET /v1/listings?seller_id=...  (và rule trùng lặp R3)
 CREATE INDEX IF NOT EXISTS listings_seller_idx
     ON listings (seller_id, created_at DESC);
+-- R3: tìm tin trùng của cùng seller
+CREATE INDEX IF NOT EXISTS listings_dup_idx
+    ON listings (seller_id, fingerprint);

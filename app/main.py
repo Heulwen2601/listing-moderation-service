@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app import db, seed
+from app import db, seed, worker
 from app.routes import error, router
 
 
@@ -14,7 +14,9 @@ async def lifespan(app: FastAPI):
     db.open_pool()
     seed.apply_schema_and_seed()
     app.state.seeded = True
+    worker.start()
     yield
+    worker.stop()
     db.close_pool()
 
 
