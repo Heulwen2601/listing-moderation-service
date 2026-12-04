@@ -6,7 +6,7 @@ from fastapi import APIRouter, Header
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictInt, StrictStr
 
-from app import db
+from app import db, rules
 
 router = APIRouter()
 
@@ -80,15 +80,16 @@ def create_listing(
         new_id = str(uuid.uuid4())
         row = conn.execute(
             """INSERT INTO listings
-                   (id, idempotency_key, request_hash, seller_id, title,
+                   (id, idempotency_key, request_hash, fingerprint, seller_id, title,
                     description, price_vnd, category_id)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (idempotency_key) DO NOTHING
                RETURNING id, status""",
             (
                 new_id,
                 key,
                 request_hash,
+                rules.fingerprint(body.model_dump()),
                 body.seller_id,
                 body.title,
                 body.description,
