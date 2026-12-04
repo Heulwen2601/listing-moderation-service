@@ -1,10 +1,12 @@
 import hashlib
 import json
 import uuid
+from typing import Literal
 
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, Header, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictInt, StrictStr
+from psycopg.types.json import Jsonb
 
 from app import db, rules
 
@@ -106,3 +108,114 @@ def create_listing(
             (key,),
         ).fetchone()
         return _replay(row, request_hash)
+    
+# ---------------------------------------------------------------------------
+# Đọc và quyết định của người duyệt
+# ---------------------------------------------------------------------------
+
+STATUSES = {
+    "pending", "auto_approved", "auto_rejected",
+    "needs_human", "published", "rejected", "expired",
+}
+
+
+def _iso(dt):
+    return dt.isoformat() if dt else None
+
+
+def serialize(row: dict) -> dict:
+    out = {
+        "id": row["id"],
+        "seller_id": row["seller_id"],
+        "title": row["title"],
+        "description": row["description"],
+        "price_vnd": row["price_vnd"],
+        "category_id": row["category_id"],
+        "status": row["status"],
+        "created_at": _iso(row["created_at"]),
+        "decided_at": _iso(row["decided_at"]),
+        "decision": None,
+    }
+    if row["outcome"]:
+        out["decision"] = {"outcome": row["outcome"], "reasons": row["reasons"]}
+    return out
+
+
+@router.get("/v1/listings/{listing_id}")
+def get_listing(listing_id: str):
+    with db.pool.connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM listings WHERE id = %s", (listing_id,)
+        ).fetchone()
+    if not row:
+        return error(404, "not_found", f"listing {listing_id!r} does not exist")
+    return serialize(row)
+
+
+@router.get("/v1/listings")
+def list_listings(
+    seller_id: str | None = None,
+    status: str | None = None,
+    limit: int = Query(default=20, ge=1, le=100),
+):
+    if status is not None and status not in STATUSES:
+        return error(400, "invalid_request", f"unknown status {status!r}")
+    with db.pool.connection() as conn:
+        rows = conn.execute(
+            """SELECT * FROM listings
+                WHERE (%s::text IS NULL OR seller_id = %s)
+                  AND (%s::text IS NULL OR status = %s)
+                ORDER BY created_at DESC, id DESC
+                LIMIT %s""",
+            (seller_id, seller_id, status, status, limit),
+        ).fetchall()
+    return {"items": [serialize(r) for r in rows]}
+
+
+class DecisionRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+    moderator_id: StrictStr = Field(min_length=1)
+    note: StrictStr | None = None
+
+
+HUMAN_SQL = """
+UPDATE listings
+   SET status = %s, outcome = %s, reasons = %s, decided_at = now(),
+       moderator_id = %s, moderator_note = %s
+ WHERE id = %s AND status = 'needs_human'
+RETURNING *
+"""
+
+
+@router.post("/v1/listings/{listing_id}/decision")
+def decide_listing(listing_id: str, body: DecisionRequest):
+    approve = body.decision == "approve"
+    reasons = [
+        {
+            "rule_id": "HUMAN",
+            "message": f"moderator {body.moderator_id} {'approved' if approve else 'rejected'} the listing"
+            + (f": {body.note}" if body.note else ""),
+            "detail": {"moderator_id": body.moderator_id, "note": body.note},
+        }
+    ]
+    with db.pool.connection() as conn:
+        # Chỉ một request thắng: UPDATE có điều kiện trên status.
+        row = conn.execute(
+            HUMAN_SQL,
+            (
+                "published" if approve else "rejected",
+                "approved" if approve else "rejected",
+                Jsonb(reasons),
+                body.moderator_id,
+                body.note,
+                listing_id,
+            ),
+        ).fetchone()
+        if row:
+            return serialize(row)
+        exists = conn.execute(
+            "SELECT 1 FROM listings WHERE id = %s", (listing_id,)
+        ).fetchone()
+    if not exists:
+        return error(404, "not_found", f"listing {listing_id!r} does not exist")
+    return error(409, "not_awaiting_review", "listing is not in needs_human")
