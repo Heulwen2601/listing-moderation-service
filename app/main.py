@@ -1,9 +1,11 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app import db, seed
+from app.routes import error, router
 
 
 @asynccontextmanager
@@ -17,6 +19,15 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Listing Moderation Service", lifespan=lifespan)
+app.include_router(router)
+
+
+@app.exception_handler(RequestValidationError)
+async def on_validation_error(request, exc: RequestValidationError):
+    msg = "; ".join(
+        f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+    )
+    return error(400, "invalid_request", msg)
 
 
 @app.get("/livez")
