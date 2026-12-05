@@ -2,7 +2,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from app import db
+from app import db, rules
 
 
 def post(client, seller="s-1004", **over):
@@ -46,12 +46,41 @@ def test_get_unknown_is_404(client):
 
 
 def test_get_pending_has_no_decision(client):
+    listing = {
+        "seller_id": "s-1002",
+        "title": f"Pending {uuid.uuid4().hex[:8]}",
+        "description": "d",
+        "price_vnd": 6_000_000,
+        "category_id": "c-phones",
+    }
+    listing_id = str(uuid.uuid4())
     with db.pool.connection() as conn:
-        conn.execute("UPDATE listings SET lease_until = now() + interval '1 hour' WHERE false")
-    lid = post(client, seller="s-1002")
-    body = client.get(f"/v1/listings/{lid}").json()
-    assert body["id"] == lid
-    assert "created_at" in body
+        conn.execute(
+            """INSERT INTO listings (id, idempotency_key, request_hash, fingerprint,
+                   seller_id, title, description, price_vnd, category_id, lease_until)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
+                       now() + interval '1 hour')""",
+            (
+                listing_id,
+                uuid.uuid4().hex,
+                "test-request-hash",
+                rules.fingerprint(listing),
+                listing["seller_id"],
+                listing["title"],
+                listing["description"],
+                listing["price_vnd"],
+                listing["category_id"],
+            ),
+        )
+
+    response = client.get(f"/v1/listings/{listing_id}")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == listing_id
+    assert body["status"] == "pending"
+    assert body["decision"] is None
+    assert body["decided_at"] is None
+    assert body["created_at"]
 
 
 def test_get_explains_decision(client):
