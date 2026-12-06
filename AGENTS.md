@@ -1,13 +1,21 @@
-# Hướng dẫn dành cho AI coding agent
+# Hướng dẫn cho coding agent
 
-- Xem `openapi.yaml` và brief bài tập là hợp đồng về API và hành vi. Không thay đổi path, payload hoặc response code đã quy định nếu chưa ghi rõ lý do.
-- Giữ rule moderation trong `app/rules.py` dưới dạng logic xác định, không side effect. Truy cập database và xử lý retry thuộc `app/worker.py`.
-- Giữ các cập nhật PostgreSQL có điều kiện cho việc commit quyết định tự động và quyết định của moderator; kết quả cũ không được ghi đè một pha đã commit.
-- Giữ dữ liệu seed trong `seed/` làm nguồn sellers, categories và banned keywords ban đầu. Nạp seed lúc khởi động qua `app/seed.py`.
-- Khi thay đổi kết quả rule hoặc vòng đời, cập nhật lý do giải thích và test tương ứng.
-- Hợp đồng chạy là `make run` / `make test`; duy trì hỗ trợ `PORT` và các dependency chạy bằng Docker.
-- Không xóa `pytest.ini`: cấu hình `pythonpath = .` cần để `make test` import được package `app`.
-- Các recipe trong `Makefile` phải bắt đầu bằng ký tự Tab thật, không thụt bằng dấu cách.
-- Lỗi validation request phải trả HTTP 400 theo hợp đồng này (FastAPI mặc định trả 422; mã 422 dành cho seller/category không tồn tại).
-- So sánh ngưỡng giá bằng số nguyên, không dùng số thực để tránh sai số làm tròn.
-- Ghi cách diễn giải brief còn chưa rõ hoặc được suy luận vào `ASSUMPTIONS.md`. Không tự tạo trải nghiệm cá nhân trong `AI-NOTES.md`; hãy hỏi chủ dự án.
+## Quy định API và hành vi
+
+- Dùng `openapi.yaml` và brief làm nguồn yêu cầu cho API và hành vi. Không tự ý đổi đường dẫn, payload hoặc mã HTTP đã quy định. Nếu thật sự cần đổi, hãy ghi rõ lý do.
+- Request không hợp lệ phải trả HTTP 400. FastAPI mặc định trả 422, nên cần giữ cách xử lý validation hiện tại. HTTP 422 dành cho seller hoặc category không tồn tại.
+- Giữ hỗ trợ `PORT` và cách chạy dự án bằng `make run` / `make test`. Các dịch vụ phụ thuộc phải chạy được bằng Docker.
+
+## Ranh giới trong code
+
+- Giữ logic moderation trong `app/rules.py` thuần và xác định: hàm rule không truy cập database và không tạo side effect.
+- Để `app/worker.py` đọc dữ liệu cần cho rule, chạy moderation và xử lý retry.
+- Nạp sellers, categories và banned keywords từ thư mục `seed/` lúc khởi động bằng `app/seed.py`.
+- Khi đổi kết quả rule hoặc vòng đời listing, cập nhật lý do giải thích và test liên quan.
+- So sánh ngưỡng giá bằng số nguyên, không dùng số thực, để tránh sai số làm tròn.
+
+## Tính đúng đắn và cấu hình
+
+- Giữ các câu cập nhật PostgreSQL có điều kiện khi commit kết quả moderation tự động và quyết định của moderator. Kết quả cũ không được ghi đè một pha đã commit.
+- Không xóa `pytest.ini`. Dòng `pythonpath = .` trong file này bảo pytest tìm code từ thư mục gốc của dự án (`.` nghĩa là thư mục hiện tại). Nhờ đó test tìm được `app`; nếu xóa cấu hình này, `make test` có thể báo không tìm thấy `app`.
+- Mỗi recipe trong `Makefile` phải bắt đầu bằng ký tự Tab thật, không phải dấu cách.

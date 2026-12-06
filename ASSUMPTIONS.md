@@ -12,13 +12,21 @@
 
 ## A2 — Định nghĩa listing active khi kiểm tra trùng
 
-**Điểm chưa rõ:** R3 nói “another active listing” nhưng không định nghĩa trạng thái nào được coi là active, hoặc listing đang pending có được tính hay không.
+**Điểm chưa rõ:** R3 nói “another active listing” nhưng không định nghĩa trạng thái nào được coi là active, hoặc listing đang `pending` có được tính hay không.
 
-**Quyết định:** Truy vấn duplicate coi các listing tạo trước ở trạng thái `pending`, `auto_approved`, `needs_human` và `published` là active. Không tính `auto_rejected`, `rejected` và `expired`.
+**Quyết định:** Tin ở trạng thái `pending`, `auto_approved`, `needs_human` và `published` được coi là active. Tin ở `auto_rejected`, `rejected` và `expired` không được tính. Khi so trùng, code hiện tại chỉ tìm tin có thứ tự trước tin đang xét theo `(created_at, id)`.
 
-**Lý do:** Listing đang chờ xử lý hoặc chờ duyệt vẫn có thể được publish, nên implementation xem chúng như đã chiếm chỗ để tránh nhận một listing tương đương khác trong lúc xử lý.
+**Lý do:** Tin đang chờ worker hoặc chờ moderator vẫn có thể được đăng, nên cần tính chúng để tránh nhận thêm một tin giống hệt trong lúc chờ.
 
-**Hệ quả nếu hiểu sai:** Nếu chỉ listing đã publish mới được tính, code hiện tại có thể từ chối listing hợp lệ vì một listing cũ hơn sau đó bị từ chối. Khi các listing trùng đã được commit vào database trước lúc worker kiểm tra, điều kiện thứ tự trong `DUP_SQL` làm listing mới hơn thấy listing cũ hơn đang active và bị từ chối; do đó chỉ một listing sống sót. Có một khe hở nếu thứ tự commit không trùng thứ tự `created_at`: vì `created_at` lấy từ `now()` của transaction, listing mới hơn có thể được commit và duyệt trước khi listing cũ hơn trở nên nhìn thấy được; sau đó listing cũ hơn không xét listing mới hơn do điều kiện chỉ tìm bản ghi trước nó, nên cả hai có thể được duyệt. Test hiện có kiểm tra duplicate tuần tự sau khi listing đầu đã publish, nhưng chưa kiểm tra tình huống cạnh tranh hoặc thứ tự commit lệch.
+**Ví dụ và hệ quả:** Bình thường, A đã được lưu ở trạng thái `pending` rồi worker mới kiểm tra B. Vì A đứng trước B, B thấy A và bị từ chối.
+
+Có khe hở khi hai request chạy cùng lúc:
+
+1. A bắt đầu giao dịch lưu trước B, nên `created_at` của A sớm hơn, nhưng giao dịch A chưa commit. Worker chưa nhìn thấy A.
+2. B lưu xong và được worker duyệt trước. Lúc đó worker không thấy A nên không phát hiện trùng.
+3. A commit và được xử lý sau B. Truy vấn của A chỉ tìm tin đứng trước A; B có `created_at` muộn hơn nên không được xét. A cũng có thể được duyệt.
+
+Như vậy, dù `pending` được tính là active, cả hai tin vẫn có thể được duyệt trong trường hợp cạnh tranh. `created_at` mặc định dùng PostgreSQL `now()`, là thời điểm giao dịch bắt đầu; còn giao dịch khác chỉ nhìn thấy tin sau khi nó commit. Test hiện có kiểm tra trường hợp tuần tự, chưa kiểm tra trường hợp cạnh tranh này. Cần tuần tự hóa kiểm tra và commit theo `(seller_id, fingerprint)` để đóng khe hở.
 
 ## A3 — Quy tắc xác định hai listing trùng nhau
 
@@ -52,23 +60,25 @@
 
 ## A6 — Thời điểm publish listing được duyệt tự động
 
-**Điểm chưa rõ:** Lifecycle thể hiện `auto_approved -> published`, trong khi R4 nói seller đáng tin cậy được publish ngay và hợp đồng API yêu cầu lúc submit trả `pending`, không đánh giá inline.
+**Điểm chưa rõ:** Brief nói seller đáng tin cậy được publish “ngay”, nhưng cũng yêu cầu API nhận tin phải trả `pending` trước rồi mới kiểm duyệt bất đồng bộ. Vì vậy, “ngay” có thể hiểu là không cần người duyệt, hoặc là phải publish ngay trong lúc xử lý request.
 
-**Quyết định:** Submit luôn trả `pending`; worker bất đồng bộ commit `auto_approved`, sau đó chuyển thành `published` ngay trong cùng tick worker. Seller đáng tin cậy bỏ qua các rule moderation khác nhưng không được đánh giá trong request POST. Khi worker rảnh, chu kỳ poll mặc định là 0,3 giây (`WORKER_POLL_SECONDS`); đây là thời gian chờ poll, không phải cam kết độ trễ tối đa. Thời gian xử lý và listing đang chờ có thể làm tăng độ trễ.
+**Quyết định:** Request gửi tin luôn nhận phản hồi `pending`. Worker xử lý sau đó. Nếu seller đáng tin và không vi phạm R1, worker duyệt tự động rồi chuyển tin sang `published`. Hai bước này diễn ra trong cùng một lượt xử lý của worker, nhưng là hai lần cập nhật database riêng biệt; trạng thái `auto_approved` có thể xuất hiện trong chốc lát. Seller đáng tin bỏ qua các rule R2, R3 và R5, nhưng không bỏ qua việc chờ worker.
 
-**Lý do:** Cách này theo yêu cầu submission bất đồng bộ rõ ràng và giữ riêng bước publish trong lifecycle.
+Khi không có tin chờ, worker mặc định kiểm tra lại sau mỗi 0,3 giây (`WORKER_POLL_SECONDS`). Đây chỉ là khoảng nghỉ giữa hai lần kiểm tra lúc worker rảnh, không phải lời hứa rằng tin sẽ được duyệt trong vòng 0,3 giây. Tin đang xếp hàng hoặc thời gian xử lý có thể làm tăng thời gian chờ.
 
-**Hệ quả nếu hiểu sai:** Nếu “ngay lập tức” có nghĩa là đồng bộ trong response gửi listing, listing của seller đáng tin cậy sẽ có một khoảng trễ ngắn trước khi thành `published`.
+**Lý do:** Brief yêu cầu API nhận tin và trả lời trước khi worker kiểm duyệt. Vì vậy, “publish ngay” của R4 được hiểu là được tự động duyệt, không phải xử lý đồng bộ ngay trong request gửi tin.
+
+**Hệ quả nếu hiểu sai:** Nếu yêu cầu là tin của seller đáng tin phải thành `published` trước khi API trả lời, cách làm hiện tại chưa đáp ứng; API sẽ trả `pending` trước và worker mới publish sau.
 
 ## A7 — Vòng đời hết hạn
 
-**Điểm chưa rõ:** `expired` xuất hiện trong lifecycle/status contract nhưng không có thời hạn, trigger hay endpoint để hết hạn listing.
+**Điểm chưa rõ:** Brief liệt kê `expired` là một trạng thái của tin, nhưng không nói tin hết hạn sau bao lâu, điều gì làm tin hết hạn, hay ai/cơ chế nào chuyển tin sang trạng thái đó.
 
-**Quyết định:** Prototype chấp nhận/serialize trạng thái này nhưng không lập lịch hay chuyển listing sang `expired`.
+**Quyết định:** Code nhận `expired` là một trạng thái hợp lệ khi lọc danh sách và có thể trả trạng thái đó trong phản hồi API. Tuy nhiên, hiện không có chức năng tự động hoặc thủ công nào chuyển tin sang `expired`.
 
-**Lý do:** Không thể suy ra an toàn thời hạn và chính sách hết hạn từ yêu cầu hiện tại.
+**Lý do:** Chưa có quy định về thời hạn. Tự chọn, ví dụ 30 hay 90 ngày, sẽ là tự đặt ra chính sách nghiệp vụ.
 
-**Hệ quả nếu hiểu sai:** Listing sẽ không tự hết hạn cho tới khi có thời hạn lưu trữ và cơ chế hết hạn được xác định.
+**Hệ quả:** Tin sẽ giữ trạng thái hiện tại vô thời hạn. Muốn tin tự hết hạn, cần quyết định thời hạn và bổ sung cơ chế chạy định kỳ để chuyển trạng thái.
 
 ## A8 — Seller vừa đáng tin cậy vừa chưa xác minh (R4 và R5)
 

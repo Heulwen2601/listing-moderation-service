@@ -2,7 +2,8 @@
 
 ## Thành phần và ranh giới
 
-- **Các route FastAPI (`app/routes.py`)** kiểm tra request, thực thi hợp đồng HTTP, xử lý idempotency key, chuyển bản ghi sang định dạng phản hồi và áp dụng quyết định của người duyệt.
+- **Ứng dụng FastAPI (`app/main.py`)** ghép các route vào ứng dụng, khởi tạo database và seed khi khởi động, rồi chạy worker. Khi ứng dụng dừng, file này dừng worker và đóng kết nối database. Nó cũng đổi lỗi validation thành HTTP 400 và cung cấp `/livez` cùng `/readyz`.
+- **Các route FastAPI (`app/routes.py`)** nhận và kiểm tra yêu cầu HTTP, xử lý idempotency key, định dạng dữ liệu trả về và ghi quyết định của moderator.
 - **PostgreSQL (`app/schema.sql`, `app/db.py`)** lưu dữ liệu seed, listing, hash idempotency, quyết định/lý do, số lần thử và lease của worker. Trạng thái listing và quyết định hiện tại được ghi trong cùng lần cập nhật một hàng.
 - **Bộ nạp seed (`app/seed.py`)** đọc các file JSON và upsert dữ liệu khi ứng dụng khởi động. Khóa advisory trong một transaction PostgreSQL tuần tự hóa việc khởi tạo schema/seed khi nhiều process cùng khởi động.
 - **Rule engine (`app/rules.py`)** là logic xác định, không thực hiện I/O. Worker lấy dữ liệu seller/category/keyword/duplicate từ DB rồi gọi engine.
@@ -24,7 +25,19 @@ Worker nhận việc bằng cách tăng `attempts` và đặt `lease_until`. N�
 
 R1–R5 chỉ đọc dữ liệu tham chiếu và không tạo side effect bên ngoài database, nên có thể chạy lại rule an toàn; kết quả moderation được bảo vệ bằng cập nhật có điều kiện trong DB. Nếu sau này thêm tác động ngoài hệ thống, chẳng hạn gửi thông báo, cần có idempotency key riêng ở đích nhận hoặc dùng outbox để quản lý việc retry riêng với lần commit quyết định nội bộ.
 
-R3 tìm duplicate bằng fingerprint gồm seller, title/description đã chuẩn hóa chữ hoa-thường và khoảng trắng, price và category. Truy vấn coi các trạng thái `pending`, `auto_approved`, `needs_human` và `published` là active, đồng thời chỉ xét listing đứng trước theo cặp `(created_at, id)`. Khi các listing trùng đã được commit trước lúc worker kiểm tra, listing mới hơn thấy listing cũ hơn (kể cả khi còn `pending`) và bị từ chối; chỉ một listing sống sót. Test hiện có xác nhận trường hợp tuần tự, nhưng chưa kiểm tra xử lý cạnh tranh. Vẫn có khe hở nếu thứ tự commit lệch thứ tự `(created_at, id)`: `created_at` được PostgreSQL gán bằng `now()` theo thời điểm bắt đầu transaction, nên worker có thể duyệt listing mới hơn khi listing cũ hơn chưa commit/chưa nhìn thấy; listing cũ hơn sau đó không xét listing mới hơn, dẫn tới cả hai có thể được duyệt.
+### R3: kiểm tra tin trùng
+
+R3 tạo fingerprint từ seller, tiêu đề, mô tả, giá và category. Chữ hoa/thường và khoảng trắng trong tiêu đề/mô tả được chuẩn hóa trước khi so sánh. Một tin được coi là đang hoạt động nếu trạng thái của nó là `pending`, `auto_approved`, `needs_human` hoặc `published`.
+
+Khi kiểm tra tin B, truy vấn chỉ tìm tin trùng đứng trước B theo `(created_at, id)`. Mục đích là giữ tin cũ hơn và từ chối tin đến sau. Trong trường hợp bình thường, nếu A đã được lưu trước khi worker kiểm tra B, A vẫn được tính dù còn `pending`; worker thấy A và từ chối B.
+
+**Ví dụ về khe hở khi hai request chạy cùng lúc:**
+
+1. Request A bắt đầu lưu trước, nên nhận `created_at` sớm hơn. Giao dịch của A bị chậm và chưa commit; worker khác chưa nhìn thấy A.
+2. Request B bắt đầu sau A nhưng lưu xong trước. Worker xử lý B khi A còn chưa nhìn thấy được, nên B được duyệt.
+3. A commit sau đó. Worker xử lý A nhưng chỉ tìm các tin có thứ tự trước A. B có `created_at` muộn hơn A, nên truy vấn bỏ qua B. A cũng có thể được duyệt.
+
+Kết quả có thể là cả A và B cùng được duyệt. Đây là khe hở đã biết; test hiện có kiểm tra trường hợp tuần tự, chưa kiểm tra lịch chạy cạnh tranh này. Nguyên nhân là `created_at` dùng PostgreSQL `now()`, tức thời điểm giao dịch bắt đầu, còn một tin chỉ hiện ra với giao dịch khác sau khi commit. Thứ tự bắt đầu giao dịch vì thế có thể khác thứ tự commit.
 
 ## Lưu trữ, topology worker và phạm vi restart
 
@@ -43,7 +56,7 @@ Thứ tự ưu tiên là R1 (từ cấm) trước tất cả rule; tiếp đến
 
 ## Những việc nên làm đầu tiên nếu đưa lên production
 
-1. Đóng lỗ hổng duplicate race bằng `pg_advisory_xact_lock` theo khóa `(seller_id, fingerprint)`, giữ transaction lock xuyên suốt bước kiểm tra duplicate đến khi commit quyết định. Nếu chỉ khóa lúc đọc rồi thả trước khi commit thì race vẫn còn.
+1. Đóng khe hở R3 bằng `pg_advisory_xact_lock` theo khóa `(seller_id, fingerprint)`. Ví dụ, hai tin cùng seller và cùng fingerprint sẽ phải lần lượt lấy cùng một khóa: worker thứ hai chờ worker thứ nhất kiểm tra và commit xong, rồi mới kiểm tra. Nhờ vậy nó thấy quyết định của tin thứ nhất. Phải giữ khóa từ trước bước tìm tin trùng đến sau khi quyết định được commit; nếu thả khóa ngay sau khi tìm thì cả hai worker vẫn có thể cùng duyệt tin của mình.
 2. Dùng lưu trữ bền vững và bổ sung quy trình vận hành cho backup, migration, giám sát worker. Cảnh báo khi lỗi lặp lại hoặc hàng đợi `pending`/`needs_human` tồn đọng lâu.
 3. Thêm xác thực quyền và audit cho quyết định của moderator; xác định chính sách retention/expiry trước khi cài đặt trạng thái `expired`.
 4. Quy định rõ cách đồng bộ seed: hiện startup cập nhật các bản ghi đã biết và thêm keyword mới, nhưng không xóa seed đã bị gỡ khỏi file nguồn.
